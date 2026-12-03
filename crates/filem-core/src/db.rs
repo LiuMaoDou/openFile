@@ -13,7 +13,17 @@ pub fn connect_reader(path: &Path) -> Result<Connection> {
 }
 
 pub fn connect(path: &Path) -> Result<Connection> {
-    let c = Connection::open(path)?;
+    connect_with_connection(Connection::open(path)?)
+}
+
+pub fn connect_existing(path: &Path) -> Result<Connection> {
+    connect_with_connection(Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?)
+}
+
+fn connect_with_connection(c: Connection) -> Result<Connection> {
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > 5 {

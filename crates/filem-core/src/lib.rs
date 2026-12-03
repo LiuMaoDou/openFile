@@ -305,6 +305,19 @@ impl Engine {
         path: &Path,
         managed_storage: Option<storage::ManagedStorage>,
     ) -> Result<Self> {
+        Self::open_with_storage_mode(path, managed_storage, true)
+    }
+    fn open_existing_with_storage(
+        path: &Path,
+        managed_storage: Option<storage::ManagedStorage>,
+    ) -> Result<Self> {
+        Self::open_with_storage_mode(path, managed_storage, false)
+    }
+    fn open_with_storage_mode(
+        path: &Path,
+        managed_storage: Option<storage::ManagedStorage>,
+        create_database: bool,
+    ) -> Result<Self> {
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
         let storage = path.parent().unwrap_or(Path::new(".")).canonicalize()?;
         let index_lock = fs::OpenOptions::new()
@@ -328,7 +341,11 @@ impl Engine {
         }
         let engine = Self {
             inner: Arc::new(Inner {
-                db: Mutex::new(db::connect(path)?),
+                db: Mutex::new(if create_database {
+                    db::connect(path)?
+                } else {
+                    db::connect_existing(path)?
+                }),
                 query_db: Mutex::new(db::connect_reader(path)?),
                 content_db: Mutex::new(db::connect_reader(path)?),
                 status_db: Mutex::new(db::connect_reader(path)?),

@@ -27,6 +27,7 @@ pub struct IndexStorage {
     pub wal_bytes: u64,
     pub total_bytes: u64,
     pub pending_path: Option<String>,
+    pub pending_mode: Option<String>,
     pub previous_path: Option<String>,
     pub migration_error: Option<String>,
     pub can_change: bool,
@@ -53,7 +54,7 @@ fn stored_path(c: &Connection, column: &str) -> Result<Option<PathBuf>> {
     Ok(bytes.map(|v| PathBuf::from(decode(&v))))
 }
 
-fn unused_destination(dir: &Path) -> Result<()> {
+fn empty_destination(dir: &Path) -> Result<()> {
     if !dir.is_dir() {
         bail!("请选择一个已存在的文件夹。");
     }
@@ -63,8 +64,10 @@ fn unused_destination(dir: &Path) -> Result<()> {
         "index.sqlite-shm",
         "index.sqlite-journal",
     ] {
-        if fs::symlink_metadata(dir.join(name)).is_ok() {
-            bail!("目标文件夹已有索引文件，请选择其他文件夹；不会覆盖原有文件。");
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => bail!("目标文件夹已有 SQLite 索引文件或日志，但缺少可用的主数据库；请检查后再选择。"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
     for entry in fs::read_dir(dir)? {
@@ -75,9 +78,41 @@ fn unused_destination(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_existing_index(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path).context("所选文件夹中不存在 index.sqlite")?;
+    if !metadata.file_type().is_file() {
+        bail!("index.sqlite 必须是普通文件，不能是目录或符号链接。");
+    }
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("无法读取已有 index.sqlite；请确认它是 SQLite 数据库且文件可访问。")?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > 5 {
+        bail!("索引版本高于当前应用支持的版本，请使用更新的 FileM。");
+    }
+    let integrity: String =
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        bail!("已有索引数据库完整性检查失败：{integrity}");
+    }
+    let required_tables: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type='table' AND name IN ('meta','scopes','directories','entries','memberships')",
+        [],
+        |row| row.get(0),
+    )?;
+    if required_tables != 5 {
+        bail!("所选文件夹中的 index.sqlite 不是有效的 FileM 索引数据库；原有文件未修改。");
+    }
+    let _: i64 = connection
+        .query_row("SELECT revision FROM meta WHERE id=1", [], |row| row.get(0))
+        .context("FileM 索引缺少必要的 meta 记录")?;
+    Ok(())
+}
+
 fn migrate(source: &Path, destination: &Path) -> Result<()> {
     let dir = destination.parent().context("目标路径没有父目录")?;
-    unused_destination(dir)?;
+    empty_destination(dir)?;
     let _source_lock = lock_file(
         &source
             .parent()
@@ -87,7 +122,7 @@ fn migrate(source: &Path, destination: &Path) -> Result<()> {
     let _destination_lock = lock_file(&dir.join(".filem-index.lock"))?;
     // Recheck after acquiring the target lock. persist_noclobber also prevents
     // overwriting a file introduced by another process during the backup.
-    unused_destination(dir)?;
+    empty_destination(dir)?;
     let source_db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let temp = tempfile::Builder::new()
         .prefix(".filem-migration-")
@@ -135,11 +170,20 @@ impl Engine {
     pub fn open_managed(data_dir: impl AsRef<Path>) -> Result<Self> {
         fs::create_dir_all(data_dir.as_ref())?;
         let data_dir = data_dir.as_ref().canonicalize()?;
-        let profile_lock = lock_file(&data_dir.join(".filem-storage.lock"))?;
+        let mut profile_lock = Some(lock_file(&data_dir.join(".filem-storage.lock"))?);
         let c = Connection::open(data_dir.join("storage.sqlite"))?;
         c.execute_batch("PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS storage(id INTEGER PRIMARY KEY CHECK(id=1), current BLOB NOT NULL,
-            pending BLOB, pending_identity TEXT, previous BLOB, error TEXT, initialized INTEGER NOT NULL DEFAULT 0);")?;
+            pending BLOB, pending_identity TEXT, pending_mode TEXT, previous BLOB, error TEXT,
+            initialized INTEGER NOT NULL DEFAULT 0);")?;
+        let columns = c
+            .prepare("PRAGMA table_info(storage)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|column| column == "pending_mode") {
+            c.execute("ALTER TABLE storage ADD COLUMN pending_mode TEXT", [])?;
+        }
+
         let default_path = data_dir.join("index/index.sqlite");
         c.execute(
             "INSERT OR IGNORE INTO storage(id,current) VALUES(1,?)",
@@ -147,44 +191,136 @@ impl Engine {
         )?;
         let mut current = stored_path(&c, "current")?.context("索引位置配置缺失")?;
         let initialized: bool =
-            c.query_row("SELECT initialized FROM storage WHERE id=1", [], |r| {
-                r.get(0)
+            c.query_row("SELECT initialized FROM storage WHERE id=1", [], |row| {
+                row.get(0)
             })?;
+
+        if let Some(destination) = stored_path(&c, "pending")? {
+            let pending_mode: Option<String> =
+                c.query_row("SELECT pending_mode FROM storage WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
+            let identity_result = (|| -> Result<()> {
+                let dir = destination.parent().context("新索引路径无效")?;
+                let expected: String = c
+                    .query_row(
+                        "SELECT pending_identity FROM storage WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .context("索引切换记录缺少目标文件夹身份")?;
+                if identity(dir, &fs::metadata(dir)?)? != expected {
+                    bail!("目标文件夹身份已变化，请重新选择存放位置。");
+                }
+                Ok(())
+            })();
+
+            match identity_result {
+                Ok(()) => match pending_mode.as_deref().unwrap_or("migrate") {
+                    "open" => match validate_existing_index(&destination) {
+                        Ok(()) => match Connection::open(data_dir.join("storage.sqlite")) {
+                            Ok(config) => {
+                                let lock = profile_lock
+                                    .take()
+                                    .context("无法锁定 FileM 索引配置")?;
+                                match Self::open_existing_with_storage(
+                                    &destination,
+                                    Some(ManagedStorage {
+                                        config: Mutex::new(config),
+                                        _lock: lock,
+                                    }),
+                                ) {
+                                    Ok(engine) => {
+                                        let managed =
+                                            engine.inner.managed_storage.as_ref().unwrap();
+                                        {
+                                            let config = managed.config.lock().unwrap();
+                                            config.execute(
+                                                "UPDATE storage SET previous=current,current=pending,
+                                                 pending=NULL,pending_identity=NULL,pending_mode=NULL,
+                                                 error=NULL,initialized=1 WHERE id=1",
+                                                [],
+                                            )?;
+                                        }
+                                        return Ok(engine);
+                                    }
+                                    Err(error) => {
+                                        profile_lock = Some(lock_file(
+                                            &data_dir.join(".filem-storage.lock"),
+                                        )?);
+                                        c.execute(
+                                            "UPDATE storage SET error=? WHERE id=1",
+                                            [format!("打开已有索引失败，仍使用原位置：{error:#}")],
+                                        )?;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                c.execute(
+                                    "UPDATE storage SET error=? WHERE id=1",
+                                    [format!("打开已有索引失败，仍使用原位置：{error:#}")],
+                                )?;
+                            }
+                        },
+                        Err(error) => {
+                            c.execute(
+                                "UPDATE storage SET error=? WHERE id=1",
+                                [format!("打开已有索引失败，仍使用原位置：{error:#}")],
+                            )?;
+                        }
+                    },
+                    "migrate" => {
+                        let result = (|| -> Result<()> {
+                            if initialized && !current.is_file() {
+                                bail!("原索引文件不可用，无法迁移到新位置。");
+                            }
+                            migrate(&current, &destination)?;
+                            c.execute(
+                                "UPDATE storage SET previous=current,current=pending,
+                                 pending=NULL,pending_identity=NULL,pending_mode=NULL,error=NULL
+                                 WHERE id=1",
+                                [],
+                            )?;
+                            Ok(())
+                        })();
+                        match result {
+                            Ok(()) => current = destination,
+                            Err(error) => {
+                                c.execute(
+                                    "UPDATE storage SET error=? WHERE id=1",
+                                    [format!("迁移未完成，仍使用原位置：{error:#}")],
+                                )?;
+                            }
+                        }
+                    }
+                    other => {
+                        c.execute(
+                            "UPDATE storage SET error=? WHERE id=1",
+                            [format!("无法识别索引切换方式 {other}，仍使用原位置。")],
+                        )?;
+                    }
+                },
+                Err(error) => {
+                    c.execute(
+                        "UPDATE storage SET error=? WHERE id=1",
+                        [format!("索引位置切换未完成，仍使用原位置：{error:#}")],
+                    )?;
+                }
+            }
+        }
+
         if initialized && !current.is_file() {
             bail!(
                 "索引文件不可用：{}。请连接对应磁盘或恢复该文件后重新启动；不会创建空白索引。",
                 display_path(&current)
             );
         }
-        if let Some(destination) = stored_path(&c, "pending")? {
-            let result = (|| -> Result<()> {
-                let dir = destination.parent().context("新索引路径无效")?;
-                let expected: String =
-                    c.query_row("SELECT pending_identity FROM storage WHERE id=1", [], |r| {
-                        r.get(0)
-                    })?;
-                if identity(dir, &fs::metadata(dir)?)? != expected {
-                    bail!("目标文件夹身份已变化，请重新选择存放位置。");
-                }
-                migrate(&current, &destination)?;
-                c.execute("UPDATE storage SET previous=current,current=pending,pending=NULL,pending_identity=NULL,error=NULL WHERE id=1", [])?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => current = destination,
-                Err(error) => {
-                    c.execute(
-                        "UPDATE storage SET error=? WHERE id=1",
-                        [format!("迁移未完成，仍使用原位置：{error:#}")],
-                    )?;
-                }
-            }
-        }
+
         let engine = Self::open_with_storage(
             &current,
             Some(ManagedStorage {
                 config: Mutex::new(c),
-                _lock: profile_lock,
+                _lock: profile_lock.context("无法锁定 FileM 索引配置")?,
             }),
         )?;
         engine
@@ -212,16 +348,21 @@ impl Engine {
         };
         let database_bytes = size("index.sqlite")?;
         let wal_bytes = size("index.sqlite-wal")?;
-        let (pending_path, previous_path, migration_error) =
+        let (pending_path, pending_mode, previous_path, migration_error) =
             if let Some(managed) = &self.inner.managed_storage {
                 let c = managed.config.lock().unwrap();
+                let pending_mode: Option<String> =
+                    c.query_row("SELECT pending_mode FROM storage WHERE id=1", [], |row| {
+                        row.get(0)
+                    })?;
                 (
                     stored_path(&c, "pending")?.map(|p| display_path(&p)),
+                    pending_mode,
                     stored_path(&c, "previous")?.map(|p| display_path(&p)),
-                    c.query_row("SELECT error FROM storage WHERE id=1", [], |r| r.get(0))?,
+                    c.query_row("SELECT error FROM storage WHERE id=1", [], |row| row.get(0))?,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             };
         Ok(IndexStorage {
             path: display_path(&self.inner.storage.join("index.sqlite")),
@@ -231,6 +372,7 @@ impl Engine {
                 .saturating_add(wal_bytes)
                 .saturating_add(size("index.sqlite-shm")?),
             pending_path,
+            pending_mode,
             previous_path,
             migration_error,
             can_change: self.inner.managed_storage.is_some(),
@@ -251,8 +393,22 @@ impl Engine {
         if dir == self.inner.storage {
             bail!("这已经是当前索引所在的文件夹。");
         }
-        unused_destination(&dir)?;
         let _destination_lock = lock_file(&dir.join(".filem-index.lock"))?;
+        let index_path = dir.join("index.sqlite");
+        let pending_mode = match fs::symlink_metadata(&index_path) {
+            Ok(metadata) => {
+                if !metadata.file_type().is_file() {
+                    bail!("index.sqlite 必须是普通文件，不能是目录或符号链接。");
+                }
+                validate_existing_index(&index_path)?;
+                "open"
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                empty_destination(&dir)?;
+                "migrate"
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut probe = tempfile::Builder::new()
             .prefix(".filem-write-check-")
             .tempfile_in(&dir)
@@ -262,8 +418,8 @@ impl Engine {
         let identity = identity(&dir, &fs::metadata(&dir)?)?;
         let c = managed.config.lock().unwrap();
         c.execute(
-            "UPDATE storage SET pending=?,pending_identity=?,error=NULL WHERE id=1",
-            params![encode(dir.join("index.sqlite").as_os_str()), identity],
+            "UPDATE storage SET pending=?,pending_identity=?,pending_mode=?,error=NULL WHERE id=1",
+            params![encode(index_path.as_os_str()), identity, pending_mode],
         )?;
         Ok(())
     }
@@ -275,7 +431,7 @@ impl Engine {
             .as_ref()
             .context("此索引不支持修改启动位置")?;
         managed.config.lock().unwrap().execute(
-            "UPDATE storage SET pending=NULL,pending_identity=NULL,error=NULL WHERE id=1",
+            "UPDATE storage SET pending=NULL,pending_identity=NULL,pending_mode=NULL,error=NULL WHERE id=1",
             [],
         )?;
         Ok(())
@@ -534,5 +690,130 @@ mod tests {
         assert!(info.migration_error.unwrap().contains("空文件夹"));
         assert!(!target.join("index.sqlite").exists());
         assert_eq!(fs::read_to_string(document).unwrap(), "created after save");
+    }
+
+    #[test]
+    fn existing_index_folder_is_opened_without_copying_or_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let target = temp.path().join("existing");
+        fs::create_dir(&target).unwrap();
+
+        let existing = Engine::open(target.join("index.sqlite")).unwrap();
+        existing
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings(key,value) VALUES('marker','existing')",
+                [],
+            )
+            .unwrap();
+        drop(existing);
+
+        let engine = Engine::open_managed(&profile).unwrap();
+        let original_path = engine.index_storage().unwrap().path;
+        engine
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO settings(key,value) VALUES('marker','current')",
+                [],
+            )
+            .unwrap();
+        engine.set_index_location(target.to_str().unwrap()).unwrap();
+        assert_eq!(
+            engine.index_storage().unwrap().pending_mode.as_deref(),
+            Some("open")
+        );
+        drop(engine);
+
+        let engine = Engine::open_managed(&profile).unwrap();
+        let info = engine.index_storage().unwrap();
+        assert_eq!(
+            info.path,
+            display_path(&target.canonicalize().unwrap().join("index.sqlite"))
+        );
+        assert_eq!(info.previous_path.as_deref(), Some(original_path.as_str()));
+        assert!(info.pending_path.is_none());
+        assert!(info.migration_error.is_none());
+        assert_eq!(
+            engine
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM settings WHERE key='marker'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "existing"
+        );
+
+        let previous = Connection::open_with_flags(
+            Path::new(&original_path),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            previous
+                .query_row(
+                    "SELECT value FROM settings WHERE key='marker'",
+                    [],
+                    |row| row.get::<_, String>(0)
+                )
+                .unwrap(),
+            "current"
+        );
+    }
+
+    #[test]
+    fn invalid_existing_index_is_rejected_without_modifying_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let target = temp.path().join("not-filem");
+        fs::create_dir(&target).unwrap();
+        let index = target.join("index.sqlite");
+        let unrelated = Connection::open(&index).unwrap();
+        unrelated
+            .execute_batch("CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES('keep');")
+            .unwrap();
+        drop(unrelated);
+        let before = fs::read(&index).unwrap();
+
+        let engine = Engine::open_managed(&profile).unwrap();
+        let error = engine
+            .set_index_location(target.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("不是有效的 FileM 索引数据库"));
+        assert_eq!(fs::read(&index).unwrap(), before);
+        assert!(engine.index_storage().unwrap().pending_path.is_none());
+    }
+
+    #[test]
+    fn missing_selected_existing_index_falls_back_to_current_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let target = temp.path().join("existing");
+        fs::create_dir(&target).unwrap();
+        let existing = Engine::open(target.join("index.sqlite")).unwrap();
+        drop(existing);
+
+        let engine = Engine::open_managed(&profile).unwrap();
+        let original_path = engine.index_storage().unwrap().path;
+        engine.set_index_location(target.to_str().unwrap()).unwrap();
+        drop(engine);
+        fs::remove_file(target.join("index.sqlite")).unwrap();
+
+        let engine = Engine::open_managed(&profile).unwrap();
+        let info = engine.index_storage().unwrap();
+        assert_eq!(info.path, original_path);
+        assert!(info
+            .migration_error
+            .as_deref()
+            .unwrap()
+            .contains("打开已有索引失败"));
+        assert_eq!(info.pending_mode.as_deref(), Some("open"));
+        assert!(info.pending_path.is_some());
     }
 }

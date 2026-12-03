@@ -8,6 +8,7 @@ interface StorageInfo {
   walBytes: number;
   totalBytes: number;
   pendingPath: string | null;
+  pendingMode: "open" | "migrate" | null;
   previousPath: string | null;
   migrationError: string | null;
   canChange: boolean;
@@ -155,7 +156,11 @@ export function IndexStorageDialog({ close }: { close: () => void }) {
                 <p className="index-storage-path">{info.pendingPath}</p>
                 <p>
                   请退出并重新打开
-                  FileM。启动时先迁移已有索引，再从新位置扫描；本次运行仍使用上面的当前位置。
+                  FileM。
+                  {info.pendingMode === "open"
+                    ? "启动时将直接打开该文件夹中的已有索引，不复制或覆盖它。"
+                    : "启动时将把当前索引完整迁移到新位置。"}
+                  本次运行仍使用上面的当前位置。
                 </p>
                 <button
                   className="text-button"
@@ -174,12 +179,11 @@ export function IndexStorageDialog({ close }: { close: () => void }) {
             )}
             {info.previousPath && (
               <div className="index-storage-previous">
-                <h3>旧索引副本</h3>
+                <h3>上一个索引位置</h3>
                 <p className="index-storage-path">{info.previousPath}</p>
                 <p>
-                  迁移已完成。旧副本仍占用原磁盘空间；确认新位置正常后，可退出
-                  FileM，再清理旧位置的 index.sqlite、index.sqlite-wal 和
-                  index.sqlite-shm。保留其他配置文件。
+                  切换前的位置记录保留，FileM 不会自动删除原数据库。若新位置使用的是另一份已有索引，
+                  两个位置可能是不同的文件库；确认不再需要旧数据后，再自行备份或清理。
                 </p>
                 <button
                   className="text-button"
@@ -197,7 +201,7 @@ export function IndexStorageDialog({ close }: { close: () => void }) {
                 void run(
                   "set_index_location",
                   { path },
-                  "新位置已保存，重启 FileM 后开始迁移。",
+                  "新位置已保存，重启 FileM 后生效。",
                 );
               }}
             >
@@ -224,7 +228,7 @@ export function IndexStorageDialog({ close }: { close: () => void }) {
                 </span>
               </button>
               <p className="field-hint">
-                请选择专门存放索引的空文件夹，不要选择资料文件夹或整个磁盘。已有文件列表、隐藏规则和内容索引会一并迁移；目标空间不足或不可用时，继续使用原位置并提示原因。
+                请选择专门存放索引的文件夹。若其中已有有效的 FileM index.sqlite，重启后直接打开该索引，不复制或覆盖；若文件夹为空，则把当前索引完整迁移到这里并创建 index.sqlite。其他文件不会被覆盖。
               </p>
               <button
                 className="button primary"
