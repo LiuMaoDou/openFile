@@ -65,7 +65,7 @@ fn empty_destination(dir: &Path) -> Result<()> {
         "index.sqlite-journal",
     ] {
         match fs::symlink_metadata(dir.join(name)) {
-            Ok(_) => bail!("目标文件夹已有 SQLite 索引文件或日志，但缺少可用的主数据库；请检查后再选择。"),
+            Ok(_) => bail!("目标文件夹已有索引文件或 SQLite 日志，但缺少可用的主数据库；请检查后再选择。"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
