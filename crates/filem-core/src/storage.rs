@@ -740,9 +740,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .query_row("SELECT value FROM settings WHERE key='marker'", [], |row| {
-
                     row.get::<_, String>(0)
-
                 })
                 .unwrap(),
             "existing"
@@ -756,9 +754,7 @@ mod tests {
         assert_eq!(
             previous
                 .query_row("SELECT value FROM settings WHERE key='marker'", [], |row| {
-
                     row.get::<_, String>(0)
-
                 })
                 .unwrap(),
             "current"
