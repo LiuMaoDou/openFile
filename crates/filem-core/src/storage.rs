@@ -65,7 +65,9 @@ fn empty_destination(dir: &Path) -> Result<()> {
         "index.sqlite-journal",
     ] {
         match fs::symlink_metadata(dir.join(name)) {
-            Ok(_) => bail!("目标文件夹已有索引文件或 SQLite 日志，但缺少可用的主数据库；请检查后再选择。"),
+            Ok(_) => bail!(
+                "目标文件夹已有索引文件或 SQLite 日志，但缺少可用的主数据库；请检查后再选择。"
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -90,8 +92,7 @@ fn validate_existing_index(path: &Path) -> Result<()> {
     if version > 5 {
         bail!("索引版本高于当前应用支持的版本，请使用更新的 FileM。");
     }
-    let integrity: String =
-        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    let integrity: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if integrity != "ok" {
         bail!("已有索引数据库完整性检查失败：{integrity}");
     }
@@ -220,9 +221,8 @@ impl Engine {
                     "open" => match validate_existing_index(&destination) {
                         Ok(()) => match Connection::open(data_dir.join("storage.sqlite")) {
                             Ok(config) => {
-                                let lock = profile_lock
-                                    .take()
-                                    .context("无法锁定 FileM 索引配置")?;
+                                let lock =
+                                    profile_lock.take().context("无法锁定 FileM 索引配置")?;
                                 match Self::open_existing_with_storage(
                                     &destination,
                                     Some(ManagedStorage {
@@ -245,9 +245,8 @@ impl Engine {
                                         return Ok(engine);
                                     }
                                     Err(error) => {
-                                        profile_lock = Some(lock_file(
-                                            &data_dir.join(".filem-storage.lock"),
-                                        )?);
+                                        profile_lock =
+                                            Some(lock_file(&data_dir.join(".filem-storage.lock"))?);
                                         c.execute(
                                             "UPDATE storage SET error=? WHERE id=1",
                                             [format!("打开已有索引失败，仍使用原位置：{error:#}")],
@@ -740,11 +739,11 @@ mod tests {
             engine
                 .lock()
                 .unwrap()
-                .query_row(
-                    "SELECT value FROM settings WHERE key='marker'",
-                    [],
-                    |row| row.get::<_, String>(0)
-                )
+                .query_row("SELECT value FROM settings WHERE key='marker'", [], |row| {
+
+                    row.get::<_, String>(0)
+
+                })
                 .unwrap(),
             "existing"
         );
@@ -756,11 +755,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             previous
-                .query_row(
-                    "SELECT value FROM settings WHERE key='marker'",
-                    [],
-                    |row| row.get::<_, String>(0)
-                )
+                .query_row("SELECT value FROM settings WHERE key='marker'", [], |row| {
+
+                    row.get::<_, String>(0)
+
+                })
                 .unwrap(),
             "current"
         );
@@ -775,7 +774,9 @@ mod tests {
         let index = target.join("index.sqlite");
         let unrelated = Connection::open(&index).unwrap();
         unrelated
-            .execute_batch("CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES('keep');")
+            .execute_batch(
+                "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES('keep');",
+            )
             .unwrap();
         drop(unrelated);
         let before = fs::read(&index).unwrap();
